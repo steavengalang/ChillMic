@@ -1,0 +1,13 @@
+[package]
+name = "chillmic"
+description = "Offline AI noise suppression for your microphone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cpal.workspace = true
+chillmic-core = { path = "../chillmic-core" }
+hound = "3.5"

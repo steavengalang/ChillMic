@@ -1,0 +1,69 @@
+# ChillMic
+
+Offline AI noise suppression for your microphone. Open source, no account, no
+cloud, no GPU required. An alternative to Krisp / NVIDIA Broadcast.
+
+Powered by [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet).
+
+> Status: early prototype (desktop app + CLI). Windows first; Linux and macOS planned.
+
+## How it works
+
+```
+real mic ──► ChillMic (DeepFilterNet3, 48 kHz, 10 ms frames) ──► virtual cable ──► Zoom / Discord / Meet / OBS
+```
+
+Windows has no user-mode way to create a microphone, so v0 writes the clean
+audio into a virtual cable you install once (for example
+[VB-CABLE](https://vb-audio.com/Cable/)). Other apps then use the cable's
+recording side ("CABLE Output") as their microphone. See
+[docs/riset-driver.md](docs/riset-driver.md) for the driver plan.
+
+## Desktop app
+
+```powershell
+cargo build --release
+.\target\release\chillmic-app.exe
+```
+
+Pick your microphone and the virtual cable, press **ON**, then choose the
+cable's recording side ("CABLE Output" for VB-CABLE) as the microphone in your
+call app. The strength slider and bypass switch apply live. Settings are saved.
+
+## CLI
+
+```powershell
+# list devices (virtual cables are tagged)
+.\target\release\chillmic.exe list
+
+# clean the default mic into the first virtual cable found
+.\target\release\chillmic.exe run
+
+# pick devices by name, keep some ambience (max 30 dB reduction)
+.\target\release\chillmic.exe run --input "Realtek" --output "CABLE Input" --atten 30
+
+# denoise a 48 kHz WAV file
+.\target\release\chillmic.exe file noisy.wav clean.wav
+
+# measure CPU cost without audio devices
+.\target\release\chillmic.exe bench
+```
+
+## Layout
+
+- `crates/chillmic-core`: model wrapper, resampler, device discovery, real-time pipeline
+- `crates/chillmic`: CLI
+- `crates/chillmic-gui`: desktop app (egui), binary `chillmic-app`
+
+## Notes
+
+- `deep_filter` comes from git (the crates.io release lacks the `tract`
+  runtime). `tract-*` is pinned to 0.21.4 because newer 0.21.x moved to
+  ndarray 0.16 and breaks libDF.
+- The model runs on its own thread; audio callbacks only touch lock-free ring
+  buffers. Output buffer is capped (`--max-buffer-ms`) to stop latency creeping
+  up when the mic and cable clocks drift.
+
+## License
+
+MIT OR Apache-2.0. DeepFilterNet is MIT/Apache-2.0.

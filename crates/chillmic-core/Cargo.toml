@@ -1,0 +1,20 @@
+[package]
+name = "chillmic-core"
+description = "DeepFilterNet noise suppression pipeline for ChillMic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ndarray.workspace = true
+rtrb.workspace = true
+cpal.workspace = true
+deep_filter.workspace = true
+
+# DeepFilterNet's libDF pins ndarray 0.15; tract >= 0.21.5 moved to ndarray 0.16.
+# Force the version from upstream's lockfile.
+tract-core = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"
+tract-hir = "=0.21.4"
