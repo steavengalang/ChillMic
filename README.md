@@ -26,9 +26,23 @@ cargo build --release
 .\target\release\chillmic-app.exe
 ```
 
-Pick your microphone and the virtual cable, press **ON**, then choose the
-cable's recording side ("CABLE Output" for VB-CABLE) as the microphone in your
-call app. The strength slider and bypass switch apply live. Settings are saved.
+Pick your microphone and the virtual cable, press the power button, then choose
+the cable's recording side ("CABLE Output" for VB-CABLE) as the microphone in
+your call app.
+
+- Reduction knob: drag or scroll; double-click for max. Applies live.
+- Bypass: send the raw mic to compare.
+- Closing the window while ChillMic is on hides it to the system tray, so your
+  call keeps working. The tray menu turns it on/off or quits.
+- "Start with Windows" launches ChillMic hidden in the tray at login.
+- English and Bahasa Indonesia (EN / ID switch).
+- Settings are saved.
+
+Flags: `--minimized` (start in the tray), `--on` (start cleaning right away),
+`--output <name>` (pick the output device by name).
+
+The interface is a single "channel strip" module scaled to the window; see
+[DESIGN.md](DESIGN.md).
 
 ## CLI
 
