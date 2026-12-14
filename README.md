@@ -19,7 +19,24 @@ audio into a virtual cable you install once (for example
 recording side ("CABLE Output") as their microphone. See
 [docs/riset-driver.md](docs/riset-driver.md) for the driver plan.
 
+## Install (Windows)
+
+Download from [Releases](https://github.com/steavengalang/ChillMic/releases):
+
+- `ChillMic-<version>-setup.exe`: installer. Per user, no admin prompt, adds a
+  Start menu entry and an uninstaller.
+- `ChillMic-<version>-windows-x64.zip`: portable, just unzip and run
+  `chillmic-app.exe`.
+
+Both include the CLI (`chillmic.exe`). Checksums are in `SHA256SUMS.txt`.
+The binaries are not code-signed yet, so Windows SmartScreen may warn on first
+run ("More info", then "Run anyway").
+
+You also need a virtual audio cable once (see below).
+
 ## Desktop app
+
+Build from source instead:
 
 ```powershell
 cargo build --release
@@ -68,6 +85,28 @@ The interface is a single "channel strip" module scaled to the window; see
 - `crates/chillmic-core`: model wrapper, resampler, device discovery, real-time pipeline
 - `crates/chillmic`: CLI
 - `crates/chillmic-gui`: desktop app (egui), binary `chillmic-app`
+- `installer/`: Inno Setup script and packaging script
+- `assets/`: app icon
+
+## Releasing
+
+Bump `version` in the root `Cargo.toml`, commit, then push a matching tag:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `Release` workflow builds, tests, packages the installer and zip, and
+publishes a GitHub release. To package locally (needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+cargo build --release
+.\installer\package.ps1 -Version 0.1.0
+```
+
+Output goes to `target\dist`.
 
 ## Notes
 
