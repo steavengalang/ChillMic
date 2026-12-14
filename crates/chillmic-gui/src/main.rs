@@ -1,21 +1,46 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! THESIS: ChillMic is one channel of a broadcast desk, not a settings form.
+//! OWN-WORLD: graphite chassis, recessed wells, silkscreen labels, LED ladders,
+//!   one mint signal color for "clean and live", amber for setup/bypass.
+//! STORY: see that it works (lit power, moving meters), set it once, hide it.
+//! FIRST VIEWPORT: wordmark + status header; IN ladder | power well | reduction
+//!   knob | OUT ladder; routing selectors; setup/guide plate; rockers + LCD.
+//! FORM: fixed 760x640 canvas scaled uniformly (0.7x..2.4x) to the window. See DESIGN.md.
+
+mod i18n;
+mod theme;
+mod tray;
+mod widgets;
+
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chillmic_core::{cpal, devices, Pipeline, PipelineConfig, ATTEN_UNLIMITED};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, UiBuilder, ViewportCommand};
 use serde::{Deserialize, Serialize};
 
+use i18n::{Lang, Tr};
+use theme::*;
+use tray::{Tray, TrayAction};
+use widgets::*;
+
 const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
-const ACCENT: Color32 = Color32::from_rgb(64, 190, 160);
+const MODULE: egui::Vec2 = egui::vec2(720.0, 600.0);
+const ATTEN_MIN: f32 = 6.0;
+const ATTEN_TOP: f32 = 60.0;
 
 fn main() -> eframe::Result {
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let (rgba, size) = icon_rgba(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ChillMic")
-            .with_inner_size([440.0, 540.0])
-            .with_min_inner_size([400.0, 520.0]),
+            .with_inner_size(CANVAS)
+            .with_min_inner_size(CANVAS * 0.7)
+            .with_icon(Arc::new(egui::IconData { rgba, width: size, height: size }))
+            .with_visible(!minimized),
         ..Default::default()
     };
     eframe::run_native("ChillMic", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -28,13 +53,38 @@ struct Settings {
     output: Option<String>,
     /// Max noise reduction in dB; `ATTEN_UNLIMITED` = no limit.
     atten: f32,
-    /// Start cleaning automatically when the app opens.
+    /// Resume cleaning when the app starts.
     enabled: bool,
+    lang: Lang,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { mic: None, output: None, atten: ATTEN_UNLIMITED, enabled: false }
+        Self { mic: None, output: None, atten: ATTEN_UNLIMITED, enabled: false, lang: Lang::En }
+    }
+}
+
+/// Smoothed level with a 1 s peak hold, in 0..1 meter units.
+#[derive(Default)]
+struct Meter {
+    fill: f32,
+    peak: f32,
+    peak_at: Option<Instant>,
+}
+
+impl Meter {
+    fn push(&mut self, raw_peak: f32) {
+        let f = level_to_fill(raw_peak);
+        self.fill = f.max(self.fill * 0.86);
+        let expired = self.peak_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1));
+        if self.fill >= self.peak || expired {
+            self.peak = self.fill;
+            self.peak_at = Some(Instant::now());
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -45,18 +95,37 @@ struct App {
     pipeline: Option<Pipeline>,
     error: Option<String>,
     bypass: bool,
-    in_level: f32,
-    out_level: f32,
+    meter_in: Meter,
+    meter_out: Meter,
+    glow: f32,
     cpu: f32,
     cpu_sample: (Instant, u64),
+    tray: Option<Tray>,
+    autostart: Option<auto_launch::AutoLaunch>,
+    autostart_on: bool,
+    quitting: bool,
+}
+
+fn build_autostart() -> Option<auto_launch::AutoLaunch> {
+    let exe = std::env::current_exe().ok()?;
+    auto_launch::AutoLaunchBuilder::new()
+        .set_app_name("ChillMic")
+        .set_app_path(exe.to_str()?)
+        .set_args(&["--minimized"])
+        .build()
+        .ok()
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        let tray = Tray::new(&cc.egui_ctx, settings.lang.tr());
+        let autostart = build_autostart();
+        let autostart_on = autostart.as_ref().and_then(|a| a.is_enabled().ok()).unwrap_or(false);
         let mut app = Self {
             settings,
             inputs: Vec::new(),
@@ -64,16 +133,33 @@ impl App {
             pipeline: None,
             error: None,
             bypass: false,
-            in_level: 0.0,
-            out_level: 0.0,
+            meter_in: Meter::default(),
+            meter_out: Meter::default(),
+            glow: 0.0,
             cpu: 0.0,
             cpu_sample: (Instant::now(), 0),
+            tray,
+            autostart,
+            autostart_on,
+            quitting: false,
         };
         app.refresh_devices();
+        // CLI overrides: `--output <name>` picks a device, `--on` starts cleaning.
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(name) = args.iter().position(|a| a == "--output").and_then(|i| args.get(i + 1)) {
+            app.settings.output = app.outputs.iter().find(|o| o.contains(name.as_str())).cloned();
+        }
+        if args.iter().any(|a| a == "--on") {
+            app.settings.enabled = true;
+        }
         if app.settings.enabled {
             app.start();
         }
         app
+    }
+
+    fn tr(&self) -> &'static Tr {
+        self.settings.lang.tr()
     }
 
     fn refresh_devices(&mut self) {
@@ -81,7 +167,6 @@ impl App {
         match devices::list(&host) {
             Ok(l) => {
                 self.inputs = l.inputs.into_iter().filter(|n| !devices::is_virtual_cable(n)).collect();
-                // Virtual cables first: those are what the user wants here.
                 let (mut cables, others): (Vec<_>, Vec<_>) =
                     l.outputs.into_iter().partition(|n| devices::is_virtual_cable(n));
                 cables.extend(others);
@@ -89,12 +174,12 @@ impl App {
                 if self.settings.mic.as_ref().is_some_and(|m| !self.inputs.contains(m)) {
                     self.settings.mic = None;
                 }
-                if self.settings.output.is_none() || !self.outputs.contains(self.settings.output.as_ref().unwrap()) {
-                    self.settings.output =
-                        self.outputs.iter().find(|n| devices::is_virtual_cable(n)).cloned();
+                if !self.settings.output.as_ref().is_some_and(|o| self.outputs.contains(o)) {
+                    self.settings.output = self.outputs.iter().find(|n| devices::is_virtual_cable(n)).cloned();
                 }
+                self.error = None;
             }
-            Err(e) => self.error = Some(format!("Could not list audio devices: {e}")),
+            Err(e) => self.error = Some(format!("Audio devices: {e}")),
         }
     }
 
@@ -102,8 +187,12 @@ impl App {
         self.outputs.iter().any(|n| devices::is_virtual_cable(n))
     }
 
+    fn running(&self) -> bool {
+        self.pipeline.is_some()
+    }
+
     fn start(&mut self) {
-        self.stop();
+        self.pipeline = None;
         let host = cpal::default_host();
         let result = (|| {
             let input = devices::find_input(&host, self.settings.mic.as_deref())?;
@@ -125,7 +214,8 @@ impl App {
             }
             Err(e) => {
                 self.settings.enabled = false;
-                self.error = Some(e.to_string());
+                // First line only; the LCD is one row.
+                self.error = Some(e.to_string().lines().next().unwrap_or_default().to_string());
             }
         }
     }
@@ -133,23 +223,34 @@ impl App {
     fn stop(&mut self) {
         self.pipeline = None;
         self.settings.enabled = false;
-        self.in_level = 0.0;
-        self.out_level = 0.0;
+        self.meter_in.reset();
+        self.meter_out.reset();
+    }
+
+    fn toggle(&mut self) {
+        if self.running() { self.stop() } else { self.start() }
     }
 
     fn restart_if_running(&mut self) {
-        if self.pipeline.is_some() {
+        if self.running() {
             self.start();
         }
     }
 
-    fn update_meters(&mut self) {
+    fn set_autostart(&mut self, on: bool) {
+        let Some(a) = &self.autostart else { return };
+        let result = if on { a.enable() } else { a.disable() };
+        match result {
+            Ok(()) => self.autostart_on = on,
+            Err(e) => self.error = Some(format!("Autostart: {e}")),
+        }
+    }
+
+    fn sample_stats(&mut self) {
         let Some(p) = &self.pipeline else { return };
         let (inp, out) = p.stats.take_peaks();
-        // Fast attack, slow release.
-        self.in_level = inp.max(self.in_level * 0.85);
-        self.out_level = out.max(self.out_level * 0.85);
-
+        self.meter_in.push(inp);
+        self.meter_out.push(out);
         let elapsed = self.cpu_sample.0.elapsed();
         if elapsed >= Duration::from_millis(500) {
             let busy = p.stats.busy_ns.load(Relaxed);
@@ -157,149 +258,258 @@ impl App {
             self.cpu_sample = (Instant::now(), busy);
         }
     }
-}
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.update_meters();
-        if self.pipeline.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+    fn knob_t(&self) -> f32 {
+        if self.settings.atten >= ATTEN_UNLIMITED {
+            1.0
+        } else {
+            ((self.settings.atten - ATTEN_MIN) / (ATTEN_TOP - ATTEN_MIN)).clamp(0.0, 0.99)
+        }
+    }
+
+    fn set_knob_t(&mut self, t: f32) {
+        self.settings.atten = if t >= 0.995 { ATTEN_UNLIMITED } else { ATTEN_MIN + t * (ATTEN_TOP - ATTEN_MIN) };
+        if let Some(p) = &self.pipeline {
+            p.set_atten_lim(self.settings.atten);
+        }
+    }
+
+    /// Scales the fixed design canvas to fill the window.
+    fn fit_zoom(ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        let base = ctx.content_rect().size() * zoom;
+        let target = (base.x / CANVAS.x).min(base.y / CANVAS.y).clamp(0.7, 2.4);
+        if (target - zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(target);
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let full = ui.max_rect();
+        let module = Rect::from_center_size(full.center(), MODULE);
+        let m = module.min.to_vec2();
+        let at = |x: f32, y: f32| Pos2::new(x, y) + m;
+        let painter = ui.painter().clone();
+
+        room(&painter, full, module.center());
+        chassis(&painter, module);
+
+        // ---- Header
+        let word = painter.text(at(36.0, 40.0), Align2::LEFT_CENTER, "ChillMic", prop(25.0), INK);
+        silk(&painter, Pos2::new(word.right() + 18.0, word.center().y + 2.0), Align2::LEFT_CENTER, tr.channel_tag, 10.5, SILK);
+        let lang_rect = Rect::from_min_size(at(MODULE.x - 36.0 - 78.0, 26.0), egui::vec2(78.0, 30.0));
+        if lang_switch(ui, lang_rect, &mut self.settings.lang) {
+            if let Some(t) = &mut self.tray {
+                t.relabel(self.settings.lang.tr());
+            }
+        }
+        let tr = self.tr();
+        let (state, color, lit) = match (self.running(), self.bypass) {
+            (true, false) => (tr.live, MINT, true),
+            (true, true) => (tr.bypassed, AMBER, true),
+            _ => (tr.standby, SILK, false),
+        };
+        let state_rect = silk(&painter, Pos2::new(lang_rect.left() - 22.0, lang_rect.center().y), Align2::RIGHT_CENTER, state, 11.0, if lit { color } else { SILK });
+        status_led(&painter, Pos2::new(state_rect.left() - 14.0, state_rect.center().y), color, lit);
+        groove(&painter, module.left() + 24.0, module.right() - 24.0, module.top() + 70.0);
+
+        // ---- Strip
+        let ladder_in = Rect::from_min_max(at(70.0, 112.0), at(98.0, 326.0));
+        let ladder_out = Rect::from_min_max(at(622.0, 112.0), at(650.0, 326.0));
+        silk(&painter, at(84.0, 92.0), Align2::CENTER_CENTER, tr.input, 10.5, SILK);
+        silk(&painter, at(636.0, 92.0), Align2::CENTER_CENTER, tr.output, 10.5, SILK);
+        let running = self.running();
+        ladder(&painter, ladder_in, self.meter_in.fill, self.meter_in.peak, running);
+        ladder(&painter, ladder_out, self.meter_out.fill, self.meter_out.peak, running);
+        ladder_scale(&painter, ladder_in, false);
+        ladder_scale(&painter, ladder_out, true);
+
+        let power_state = if running { tr.on } else { tr.off };
+        if power_button(ui, at(278.0, 219.0), self.glow, self.meter_out.fill, power_state, tr.power_hint).clicked() {
+            self.toggle();
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
+        let knob_c = at(482.0, 206.0);
+        silk(&painter, at(482.0, 104.0), Align2::CENTER_CENTER, tr.reduction, 10.5, SILK);
+        let mut t = self.knob_t();
+        if knob(ui, knob_c, &mut t, tr.knob_hint).changed() {
+            self.set_knob_t(t);
+        }
+        silk(&painter, at(430.0, 274.0), Align2::CENTER_CENTER, tr.less, 9.5, SILK.gamma_multiply(0.8));
+        silk(&painter, at(534.0, 274.0), Align2::CENTER_CENTER, tr.max, 9.5, SILK.gamma_multiply(0.8));
+        let value = if self.settings.atten >= ATTEN_UNLIMITED {
+            tr.max.to_string()
+        } else {
+            format!("{:.0} dB", self.settings.atten)
+        };
+        painter.text(at(482.0, 306.0), Align2::CENTER_CENTER, value, mono(17.0), INK);
+        groove(&painter, module.left() + 24.0, module.right() - 24.0, module.top() + 356.0);
 
-            // Header + power button.
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("ChillMic").size(26.0).strong());
-                    ui.label(RichText::new("Offline AI noise suppression").weak());
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let running = self.pipeline.is_some();
-                    let (text, fill) = if running {
-                        ("ON", ACCENT)
-                    } else {
-                        ("OFF", ui.visuals().widgets.inactive.bg_fill)
-                    };
-                    let button = egui::Button::new(RichText::new(text).size(20.0).strong()).fill(fill);
-                    if ui.add_sized([96.0, 44.0], button).clicked() {
-                        if running { self.stop() } else { self.start() }
-                    }
-                });
-            });
-            ui.separator();
-
-            // Devices.
-            let mut changed = false;
-            egui::Grid::new("devices").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Microphone");
-                let label = self.settings.mic.clone().unwrap_or_else(|| "System default".into());
-                egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(label).show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut self.settings.mic, None, "System default").changed();
+        // ---- Routing
+        silk(&painter, at(36.0, 382.0), Align2::LEFT_CENTER, tr.source, 10.0, SILK);
+        silk(&painter, at(354.0, 382.0), Align2::LEFT_CENTER, tr.route_to, 10.0, SILK);
+        let mut changed = false;
+        let mic_rect = Rect::from_min_size(at(36.0, 396.0), egui::vec2(300.0, 38.0));
+        let out_rect = Rect::from_min_size(at(354.0, 396.0), egui::vec2(282.0, 38.0));
+        let refresh_rect = Rect::from_min_size(at(646.0, 396.0), egui::vec2(38.0, 38.0));
+        {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(mic_rect));
+            let label = self.settings.mic.clone().unwrap_or_else(|| tr.system_default.into());
+            egui::ComboBox::from_id_salt("mic")
+                .width(mic_rect.width())
+                .selected_text(elide(&label, 36))
+                .show_ui(&mut child, |ui| {
+                    changed |= ui.selectable_value(&mut self.settings.mic, None, tr.system_default).changed();
                     for n in &self.inputs {
                         changed |= ui.selectable_value(&mut self.settings.mic, Some(n.clone()), n).changed();
                     }
                 });
-                ui.end_row();
-
-                ui.label("Send to");
-                let label = self.settings.output.clone().unwrap_or_else(|| "Choose a virtual cable".into());
-                egui::ComboBox::from_id_salt("out").width(260.0).selected_text(label).show_ui(ui, |ui| {
+        }
+        {
+            let mut child = ui.new_child(UiBuilder::new().max_rect(out_rect));
+            let label = self.settings.output.clone().unwrap_or_else(|| tr.choose_cable.into());
+            egui::ComboBox::from_id_salt("out")
+                .width(out_rect.width())
+                .selected_text(elide(&label, 32))
+                .show_ui(&mut child, |ui| {
                     for n in &self.outputs {
-                        let text = if devices::is_virtual_cable(n) { format!("{n}  (virtual)") } else { n.clone() };
+                        let text = if devices::is_virtual_cable(n) { format!("{n}  · {}", tr.virtual_tag) } else { n.clone() };
                         changed |= ui.selectable_value(&mut self.settings.output, Some(n.clone()), text).changed();
                     }
                 });
-                ui.end_row();
-            });
-            if ui.small_button("Refresh devices").clicked() {
-                self.refresh_devices();
-            }
-            if changed {
-                self.restart_if_running();
-            }
+        }
+        if refresh_button(ui, refresh_rect, tr.refresh).clicked() {
+            self.refresh_devices();
+        }
+        if changed {
+            self.restart_if_running();
+        }
 
-            // Strength.
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Noise reduction");
-                let value = if self.settings.atten >= ATTEN_UNLIMITED {
-                    "Max".to_string()
-                } else {
-                    format!("{:.0} dB", self.settings.atten)
-                };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(value).strong());
-                });
-            });
-            ui.spacing_mut().slider_width = ui.available_width();
-            let slider = egui::Slider::new(&mut self.settings.atten, 6.0..=ATTEN_UNLIMITED).show_value(false);
-            if ui.add(slider).changed() {
-                if let Some(p) = &self.pipeline {
-                    p.set_atten_lim(self.settings.atten);
-                }
+        // ---- Setup / guide plate
+        let plate_rect = Rect::from_min_size(at(36.0, 450.0), egui::vec2(648.0, 70.0));
+        let (accent, title, body) = if !self.has_cable() {
+            (AMBER, tr.no_cable_title, tr.no_cable_body)
+        } else if running {
+            (MINT, tr.guide_title, tr.guide_body)
+        } else {
+            (SILK, tr.ready_title, tr.ready_body)
+        };
+        plate(&painter, plate_rect, accent);
+        let text_w = if self.has_cable() { 590.0 } else { 440.0 };
+        painter.text(plate_rect.min + egui::vec2(26.0, 18.0), Align2::LEFT_CENTER, title, prop(14.0), INK);
+        let galley = painter.layout(body.to_string(), prop(12.5), SILK, text_w);
+        painter.galley(plate_rect.min + egui::vec2(26.0, 30.0), galley, SILK);
+        if !self.has_cable() {
+            let b = Rect::from_min_size(plate_rect.right_top() + egui::vec2(-160.0, 17.0), egui::vec2(142.0, 36.0));
+            let resp = ui
+                .interact(b, ui.scope_id().with("get_cable"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(VB_CABLE_URL);
+            let hot = resp.hovered();
+            painter.rect_filled(b, 9.0, if hot { AMBER.gamma_multiply(0.22) } else { AMBER.gamma_multiply(0.12) });
+            painter.rect_stroke(b, 9.0, egui::Stroke::new(1.0, AMBER), egui::StrokeKind::Inside);
+            painter.text(b.center(), Align2::CENTER_CENTER, tr.get_cable, prop(13.5), AMBER);
+            if resp.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(VB_CABLE_URL));
             }
-            ui.label(RichText::new("Lower keeps some room sound, Max removes as much noise as possible.").weak().small());
+        }
 
-            if ui.checkbox(&mut self.bypass, "Bypass (send the raw mic, to compare)").changed() {
-                if let Some(p) = &self.pipeline {
-                    p.bypass.store(self.bypass, Relaxed);
-                }
-            }
-
-            // Meters.
-            ui.separator();
-            meter(ui, "Mic in", self.in_level);
-            meter(ui, "Clean out", self.out_level);
-
+        // ---- Footer
+        if rocker(ui, at(36.0, 546.0), self.bypass, tr.bypass, AMBER, "bypass").clicked() {
+            self.bypass = !self.bypass;
             if let Some(p) = &self.pipeline {
-                ui.label(
-                    RichText::new(format!(
-                        "Running · DSP {:.1}% of one core · model delay {:.0} ms · mic {} Hz",
-                        self.cpu, p.delay_ms, p.input_rate
-                    ))
-                    .small()
-                    .color(ACCENT),
-                );
+                p.bypass.store(self.bypass, Relaxed);
             }
+        }
+        if self.autostart.is_some() {
+            let on = self.autostart_on;
+            if rocker(ui, at(156.0, 546.0), on, tr.autostart, MINT, "autostart").clicked() {
+                self.set_autostart(!on);
+            }
+        }
+        let lcd_rect = Rect::from_min_size(at(404.0, 540.0), egui::vec2(280.0, 38.0));
+        let (text, color) = if let Some(e) = &self.error {
+            (format!("! {e}"), RED)
+        } else if let Some(p) = &self.pipeline {
+            let mode = if self.bypass { "RAW" } else { "DSP" };
+            (
+                format!("{mode} {:>4.1}%  ·  {:.0} MS  ·  {} KHZ", self.cpu, p.delay_ms, p.input_rate / 1000),
+                if self.bypass { AMBER } else { MINT },
+            )
+        } else {
+            (tr.lcd_standby.to_string(), SILK)
+        };
+        lcd(&painter, lcd_rect, &text, color);
+    }
+}
 
-            // Help / errors.
-            if !self.has_cable() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new("No virtual cable found").strong());
-                    ui.label("ChillMic sends clean audio into a virtual cable that other apps use as a microphone.");
-                    ui.horizontal(|ui| {
-                        ui.label("Install");
-                        ui.hyperlink_to("VB-CABLE (free)", VB_CABLE_URL);
-                        ui.label("then press Refresh devices.");
-                    });
-                });
-            } else if self.pipeline.is_some() {
-                ui.label(
-                    RichText::new("In Zoom / Discord / Meet, choose the cable's recording side as your microphone (VB-CABLE: \"CABLE Output\").")
-                        .small()
-                        .weak(),
-                );
+fn elide(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        Self::fit_zoom(ctx);
+
+        while let Some(action) = self.tray.as_ref().and_then(|t| t.poll()) {
+            match action {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::Toggle => self.toggle(),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
             }
-            if let Some(e) = &self.error {
-                ui.colored_label(Color32::from_rgb(230, 90, 90), e);
-            }
-        });
+        }
+
+        // Closing while cleaning hides to the tray so the call keeps working.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.tray.is_some()
+            && self.running()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        let on = self.running();
+        let tr = self.tr();
+        if let Some(t) = &mut self.tray {
+            t.sync(on, tr);
+        }
+
+        self.sample_stats();
+        let target = if on { 1.0 } else { 0.0 };
+        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        self.glow += (target - self.glow) * (dt * 12.0).min(1.0);
+        if (self.glow - target).abs() < 0.005 {
+            self.glow = target;
+        }
+        if on || self.glow != target {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(ROOM))
+            .show(ui, |ui| self.draw(ui));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
-}
 
-/// Level bar on a -60..0 dBFS scale.
-fn meter(ui: &mut egui::Ui, label: &str, peak: f32) {
-    let db = 20.0 * peak.max(1e-6).log10();
-    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    ui.horizontal(|ui| {
-        ui.add_sized([70.0, 16.0], egui::Label::new(label));
-        let color = if db > -3.0 { Color32::from_rgb(230, 90, 90) } else { ACCENT };
-        ui.add(egui::ProgressBar::new(fill).desired_height(10.0).fill(color));
-    });
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Color32::from_rgb(0x0E, 0x10, 0x13).to_normalized_gamma_f32()
+    }
 }
