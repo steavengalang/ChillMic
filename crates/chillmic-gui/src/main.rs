@@ -108,12 +108,15 @@ struct App {
 
 fn build_autostart() -> Option<auto_launch::AutoLaunch> {
     let exe = std::env::current_exe().ok()?;
-    auto_launch::AutoLaunchBuilder::new()
+    let mut builder = auto_launch::AutoLaunchBuilder::new();
+    builder
         .set_app_name("ChillMic")
         .set_app_path(exe.to_str()?)
-        .set_args(&["--minimized"])
-        .build()
-        .ok()
+        .set_args(&["--minimized"]);
+    // Per-user only: never touch HKLM even when launched elevated.
+    #[cfg(windows)]
+    builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
+    builder.build().ok()
 }
 
 impl App {
