@@ -311,20 +311,23 @@ pub fn lang_switch(ui: &mut Ui, rect: Rect, lang: &mut Lang) -> bool {
     changed
 }
 
-/// Square recessed button with a circular-arrow glyph.
-pub fn refresh_button(ui: &mut Ui, rect: Rect, hint: &str) -> Response {
-    let resp = ui.interact(rect, ui.scope_id().with("refresh"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
+/// Square recessed button with a circular-arrow glyph. `spin` (radians)
+/// rotates the glyph while a device scan is in flight.
+pub fn refresh_button(ui: &mut Ui, rect: Rect, hint: &str, id: &str, spin: Option<f32>) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint);
     let p = ui.painter();
     let hot = resp.hovered();
     p.rect_filled(rect, CornerRadius::same(9), RECESS);
     p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, if hot { MINT.gamma_multiply(0.55) } else { EDGE }), StrokeKind::Inside);
     let c = rect.center();
-    let color = if hot { INK } else { SILK };
+    let color = if spin.is_some() { MINT } else if hot { INK } else { SILK };
     let r = 8.0;
-    p.add(Shape::line(arc(c, r, -PI * 0.35, PI * 1.35), Stroke::new(2.0, color)));
-    let tip = c + r * Vec2::angled(-PI * 0.35);
+    let a = spin.unwrap_or(0.0);
+    p.add(Shape::line(arc(c, r, a - PI * 0.35, a + PI * 1.35), Stroke::new(2.0, color)));
+    let tip = c + r * Vec2::angled(a - PI * 0.35);
+    let rot = |v: Vec2| Vec2::new(v.x * a.cos() - v.y * a.sin(), v.x * a.sin() + v.y * a.cos());
     p.add(Shape::convex_polygon(
-        vec![tip + egui::vec2(-4.5, -3.5), tip + egui::vec2(3.5, 1.0), tip + egui::vec2(-3.0, 4.0)],
+        vec![tip + rot(egui::vec2(-4.5, -3.5)), tip + rot(egui::vec2(3.5, 1.0)), tip + rot(egui::vec2(-3.0, 4.0))],
         color,
         Stroke::NONE,
     ));
