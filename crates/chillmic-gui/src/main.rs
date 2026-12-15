@@ -14,6 +14,8 @@ mod tray;
 mod widgets;
 
 use std::sync::atomic::Ordering::Relaxed;
+use std::f32::consts::TAU;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -104,7 +106,20 @@ struct App {
     autostart: Option<auto_launch::AutoLaunch>,
     autostart_on: bool,
     quitting: bool,
+    /// Device scan running on a worker thread (WASAPI enumeration can stall).
+    scan: Option<mpsc::Receiver<Result<devices::DeviceList, String>>>,
+    scan_started: Instant,
+    last_scan: Instant,
+    /// When a virtual cable first appeared while the app was open.
+    cable_found_at: Option<Instant>,
 }
+
+/// While no virtual cable exists, look for one this often.
+const CABLE_POLL: Duration = Duration::from_secs(3);
+/// Keep the spinner up at least this long so a click reads as a check.
+const MIN_SCAN: Duration = Duration::from_millis(700);
+/// How long the "cable found" note stays.
+const FOUND_NOTE: Duration = Duration::from_secs(12);
 
 fn build_autostart() -> Option<auto_launch::AutoLaunch> {
     let exe = std::env::current_exe().ok()?;
@@ -145,6 +160,10 @@ impl App {
             autostart,
             autostart_on,
             quitting: false,
+            scan: None,
+            scan_started: Instant::now(),
+            last_scan: Instant::now(),
+            cable_found_at: None,
         };
         app.refresh_devices();
         // CLI overrides: `--output <name>` picks a device, `--on` starts cleaning.
@@ -165,9 +184,53 @@ impl App {
         self.settings.lang.tr()
     }
 
+    /// Synchronous scan, used once at startup.
     fn refresh_devices(&mut self) {
-        let host = cpal::default_host();
-        match devices::list(&host) {
+        let r = devices::list(&cpal::default_host()).map_err(|e| e.to_string());
+        self.last_scan = Instant::now();
+        self.apply_devices(r, false);
+    }
+
+    /// Starts a background scan unless one is already running.
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scan.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = devices::list(&cpal::default_host()).map_err(|e| e.to_string());
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.scan = Some(rx);
+        self.scan_started = Instant::now();
+    }
+
+    fn poll_scan(&mut self) {
+        if self.scan_started.elapsed() < MIN_SCAN {
+            return;
+        }
+        let Some(rx) = &self.scan else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.scan = None;
+                self.last_scan = Instant::now();
+                self.apply_devices(r, true);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.scan = None,
+        }
+    }
+
+    fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    /// `announce`: a cable that newly appeared gets selected and a note shown.
+    fn apply_devices(&mut self, r: Result<devices::DeviceList, String>, announce: bool) {
+        let had_cable = self.has_cable();
+        match r {
             Ok(l) => {
                 self.inputs = l.inputs.into_iter().filter(|n| !devices::is_virtual_cable(n)).collect();
                 let (mut cables, others): (Vec<_>, Vec<_>) =
@@ -181,6 +244,12 @@ impl App {
                     self.settings.output = self.outputs.iter().find(|n| devices::is_virtual_cable(n)).cloned();
                 }
                 self.error = None;
+                if announce && !had_cable && self.has_cable() {
+                    self.cable_found_at = Some(Instant::now());
+                    if !self.running() {
+                        self.settings.output = self.outputs.iter().find(|n| devices::is_virtual_cable(n)).cloned();
+                    }
+                }
             }
             Err(e) => self.error = Some(format!("Audio devices: {e}")),
         }
@@ -382,8 +451,9 @@ impl App {
                     }
                 });
         }
-        if refresh_button(ui, refresh_rect, tr.refresh).clicked() {
-            self.refresh_devices();
+        let spin = self.scanning().then(|| self.scan_started.elapsed().as_secs_f32() * TAU * 1.1);
+        if refresh_button(ui, refresh_rect, tr.refresh, "refresh", spin).clicked() {
+            self.start_scan(ui.ctx());
         }
         if changed {
             self.restart_if_running();
@@ -391,19 +461,32 @@ impl App {
 
         // ---- Setup / guide plate
         let plate_rect = Rect::from_min_size(at(36.0, 450.0), egui::vec2(648.0, 70.0));
-        let (accent, title, body) = if !self.has_cable() {
-            (AMBER, tr.no_cable_title, tr.no_cable_body)
-        } else if running {
-            (MINT, tr.guide_title, tr.guide_body)
-        } else {
-            (SILK, tr.ready_title, tr.ready_body)
-        };
-        plate(&painter, plate_rect, accent);
-        let text_w = if self.has_cable() { 590.0 } else { 440.0 };
-        painter.text(plate_rect.min + egui::vec2(26.0, 18.0), Align2::LEFT_CENTER, title, prop(14.0), INK);
-        let galley = painter.layout(body.to_string(), prop(12.5), SILK, text_w);
-        painter.galley(plate_rect.min + egui::vec2(26.0, 30.0), galley, SILK);
+        let found = self
+            .cable_found_at
+            .filter(|t| t.elapsed() < FOUND_NOTE && self.has_cable())
+            .map(|_| self.settings.output.clone().unwrap_or_default());
         if !self.has_cable() {
+            plate(&painter, plate_rect, AMBER);
+            painter.text(plate_rect.min + egui::vec2(26.0, 17.0), Align2::LEFT_CENTER, tr.no_cable_title, prop(14.0), INK);
+            let galley = painter.layout(tr.no_cable_body.to_string(), prop(12.5), SILK, 400.0);
+            painter.galley(plate_rect.min + egui::vec2(26.0, 28.0), galley, SILK);
+
+            // Live check status: pulsing LED while scanning, last result otherwise.
+            let led = plate_rect.min + egui::vec2(30.0, 55.0);
+            let (status, lit) = if self.scanning() {
+                let pulse = 0.55 + 0.45 * (self.scan_started.elapsed().as_secs_f32() * 7.0).sin();
+                (tr.searching.to_string(), AMBER.gamma_multiply(pulse))
+            } else {
+                let ago = self.last_scan.elapsed().as_secs();
+                (format!("{} · {}", tr.not_found, tr.checked_ago.replace("{}", &ago.to_string())), AMBER.gamma_multiply(0.35))
+            };
+            painter.circle_filled(led, 3.0, lit);
+            silk(&painter, led + egui::vec2(9.0, 0.0), Align2::LEFT_CENTER, &status, 9.5, AMBER.gamma_multiply(0.8));
+
+            let check = Rect::from_min_size(plate_rect.right_top() + egui::vec2(-206.0, 17.0), egui::vec2(36.0, 36.0));
+            if refresh_button(ui, check, tr.check_hint, "check_cable", spin).clicked() {
+                self.start_scan(ui.ctx());
+            }
             let b = Rect::from_min_size(plate_rect.right_top() + egui::vec2(-160.0, 17.0), egui::vec2(142.0, 36.0));
             let resp = ui
                 .interact(b, ui.scope_id().with("get_cable"), egui::Sense::click())
@@ -416,6 +499,18 @@ impl App {
             if resp.clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(VB_CABLE_URL));
             }
+        } else {
+            let (accent, title, body) = if let Some(name) = found.filter(|_| !running) {
+                (MINT, tr.found_title.to_string(), tr.found_body.replace("{}", &name))
+            } else if running {
+                (MINT, tr.guide_title.to_string(), tr.guide_body.to_string())
+            } else {
+                (SILK, tr.ready_title.to_string(), tr.ready_body.to_string())
+            };
+            plate(&painter, plate_rect, accent);
+            painter.text(plate_rect.min + egui::vec2(26.0, 18.0), Align2::LEFT_CENTER, title, prop(14.0), INK);
+            let galley = painter.layout(body, prop(12.5), SILK, 590.0);
+            painter.galley(plate_rect.min + egui::vec2(26.0, 30.0), galley, SILK);
         }
 
         // ---- Footer
@@ -488,6 +583,16 @@ impl eframe::App for App {
         let tr = self.tr();
         if let Some(t) = &mut self.tray {
             t.sync(on, tr);
+        }
+
+        self.poll_scan();
+        if !self.has_cable() {
+            if !self.scanning() && self.last_scan.elapsed() >= CABLE_POLL {
+                self.start_scan(ctx);
+            }
+            // Keep the "checked Ns ago" readout and spinner moving.
+            let every = if self.scanning() { 33 } else { 500 };
+            ctx.request_repaint_after(Duration::from_millis(every));
         }
 
         self.sample_stats();
