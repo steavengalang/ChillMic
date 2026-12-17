@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "chillmic"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chillmic-core",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "chillmic-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "chillmic-gui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "auto-launch",
