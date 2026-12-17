@@ -38,6 +38,9 @@ pub struct Stats {
     pub input_overflows: AtomicU64,
     pub output_underruns: AtomicU64,
     pub trimmed_samples: AtomicU64,
+    /// Set when a device stream reports an error (unplugged, driver reset).
+    /// The pipeline is dead after this; the caller should restart it.
+    pub stream_error: AtomicBool,
     /// Peak |sample| since last read, as f32 bits. Read with [`Stats::take_peaks`].
     in_peak: AtomicU32,
     out_peak: AtomicU32,
@@ -61,6 +64,18 @@ impl Stats {
 
 /// Attenuation limit value meaning "no limit".
 pub const ATTEN_UNLIMITED: f32 = 100.0;
+
+/// Whether a stream error means the stream is dead. Glitches (xruns), route
+/// changes the stream already followed, and refused real-time priority are
+/// reported through the same callback but need no restart.
+pub(crate) fn is_fatal(e: &cpal::Error) -> bool {
+    use cpal::ErrorKind as K;
+    !matches!(e.kind(), K::Xrun | K::DeviceChanged | K::RealtimeDenied | K::DeviceBusy)
+}
+
+/// Audio the output side holds before it starts (and after an underrun),
+/// so jitter between the input and output clocks does not crackle.
+const PRIME_MS: u32 = 20;
 
 /// Running pipeline. Dropping it stops audio.
 pub struct Pipeline {
@@ -127,7 +142,8 @@ impl Pipeline {
                         return;
                     }
                 };
-                let delay_ms = denoiser.delay_samples() as f32 * 1000.0 / SAMPLE_RATE as f32;
+                let delay_ms =
+                    denoiser.delay_samples() as f32 * 1000.0 / SAMPLE_RATE as f32 + PRIME_MS as f32;
                 let _ = ready_tx.send(Ok(delay_ms));
                 let worker = Worker {
                     denoiser,
@@ -252,6 +268,9 @@ fn build_input(
         SampleFormat::I16 => input_stream::<i16>(device, cfg, tx, stats.clone())?,
         SampleFormat::I32 => input_stream::<i32>(device, cfg, tx, stats.clone())?,
         SampleFormat::U16 => input_stream::<u16>(device, cfg, tx, stats.clone())?,
+        SampleFormat::I8 => input_stream::<i8>(device, cfg, tx, stats.clone())?,
+        SampleFormat::U8 => input_stream::<u8>(device, cfg, tx, stats.clone())?,
+        SampleFormat::F64 => input_stream::<f64>(device, cfg, tx, stats.clone())?,
         f => bail!("unsupported microphone sample format {f:?}"),
     })
 }
@@ -267,6 +286,7 @@ where
     f32: FromSample<T>,
 {
     let channels = cfg.channels as usize;
+    let err_stats = stats.clone();
     let stream = device.build_input_stream(
         cfg.clone(),
         move |data: &[T], _| {
@@ -278,7 +298,12 @@ where
                 }
             }
         },
-        |e| eprintln!("microphone error: {e}"),
+        move |e| {
+            eprintln!("microphone error: {e}");
+            if is_fatal(&e) {
+                err_stats.stream_error.store(true, Relaxed);
+            }
+        },
         None,
     )?;
     Ok(stream)
@@ -296,6 +321,9 @@ fn build_output(
         SampleFormat::I16 => output_stream::<i16>(device, cfg, rx, stats.clone())?,
         SampleFormat::I32 => output_stream::<i32>(device, cfg, rx, stats.clone())?,
         SampleFormat::U16 => output_stream::<u16>(device, cfg, rx, stats.clone())?,
+        SampleFormat::I8 => output_stream::<i8>(device, cfg, rx, stats.clone())?,
+        SampleFormat::U8 => output_stream::<u8>(device, cfg, rx, stats.clone())?,
+        SampleFormat::F64 => output_stream::<f64>(device, cfg, rx, stats.clone())?,
         f => bail!("unsupported output sample format {f:?}"),
     })
 }
@@ -310,19 +338,36 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = cfg.channels as usize;
+    let prime = (SAMPLE_RATE * PRIME_MS / 1000) as usize;
+    let mut primed = false;
+    let err_stats = stats.clone();
     let stream = device.build_output_stream(
         cfg.clone(),
         move |data: &mut [T], _| {
+            if !primed && rx.slots() >= prime {
+                primed = true;
+            }
             for frame in data.chunks_mut(channels) {
-                let s = rx.pop().unwrap_or_else(|_| {
-                    stats.output_underruns.fetch_add(1, Relaxed);
+                let s = if primed {
+                    rx.pop().unwrap_or_else(|_| {
+                        // Ran dry: go silent until a full prime is buffered again.
+                        stats.output_underruns.fetch_add(1, Relaxed);
+                        primed = false;
+                        0.0
+                    })
+                } else {
                     0.0
-                });
+                };
                 let v = T::from_sample(s);
                 frame.iter_mut().for_each(|o| *o = v);
             }
         },
-        |e| eprintln!("output error: {e}"),
+        move |e| {
+            eprintln!("output error: {e}");
+            if is_fatal(&e) {
+                err_stats.stream_error.store(true, Relaxed);
+            }
+        },
         None,
     )?;
     Ok(stream)

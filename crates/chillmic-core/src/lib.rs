@@ -4,6 +4,7 @@ pub mod denoise;
 pub mod devices;
 pub mod pipeline;
 pub mod resample;
+pub mod voicecheck;
 
 pub use cpal;
 pub use denoise::{Denoiser, SAMPLE_RATE};
