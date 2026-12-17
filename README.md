@@ -47,6 +47,9 @@ Pick your microphone and the virtual cable, press the power button, then choose
 the cable's recording side ("CABLE Output" for VB-CABLE) as the microphone in
 your call app.
 
+- Voice check (header button): record 6 seconds, then switch between the
+  original and the cleaned version while it plays. Works before any virtual
+  cable is installed.
 - Reduction knob: drag or scroll; double-click for max. Applies live.
 - Bypass: send the raw mic to compare.
 - Closing the window while ChillMic is on hides it to the system tray, so your
@@ -55,7 +58,7 @@ your call app.
 - English and Bahasa Indonesia (EN / ID switch).
 - Settings are saved.
 
-Flags: `--minimized` (start in the tray), `--on` (start cleaning right away),
+Flags: `--minimized` (start in the tray), `--on` (start cleaning right away), `--voice-check` (open the voice check),
 `--output <name>` (pick the output device by name).
 
 The interface is a single "channel strip" module scaled to the window; see

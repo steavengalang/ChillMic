@@ -84,6 +84,19 @@ pub fn find_output(host: &Host, query: Option<&str>) -> Result<Device> {
     }
 }
 
+/// Picks speakers or headphones to listen on: the default output unless it is
+/// a virtual cable, then the first real output.
+pub fn find_monitor_output(host: &Host) -> Result<Device> {
+    if let Some(d) = host.default_output_device() {
+        if !is_virtual_cable(&name(&d)) {
+            return Ok(d);
+        }
+    }
+    host.output_devices()?
+        .find(|d| !is_virtual_cable(&name(d)))
+        .ok_or_else(|| anyhow!("no speakers or headphones found"))
+}
+
 /// Exact name match wins; otherwise the first case-insensitive substring match.
 fn find_by_name(
     devices: impl Iterator<Item = Device>,

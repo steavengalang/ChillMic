@@ -357,6 +357,7 @@ dependencies = [
  "anyhow",
  "cpal",
  "deep_filter",
+ "hound",
  "ndarray",
  "rtrb",
  "tract-core",

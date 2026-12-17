@@ -8,12 +8,15 @@
 //!   knob | OUT ladder; routing selectors; setup/guide plate; rockers + LCD.
 //! FORM: fixed 760x640 canvas scaled uniformly (0.7x..2.4x) to the window. See DESIGN.md.
 
+mod check;
 mod i18n;
 mod theme;
 mod tray;
 mod widgets;
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::f32::consts::TAU;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -33,8 +36,26 @@ const MODULE: egui::Vec2 = egui::vec2(720.0, 600.0);
 const ATTEN_MIN: f32 = 6.0;
 const ATTEN_TOP: f32 = 60.0;
 
+/// Local port used to keep a single instance: the first one listens, a second
+/// launch asks it to show its window and exits.
+const INSTANCE_PORT: u16 = 47291;
+
 fn main() -> eframe::Result {
     let minimized = std::env::args().any(|a| a == "--minimized");
+    let listener = match TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INSTANCE_PORT));
+            if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                // Already running. Bring it forward unless this is the login launch.
+                if !minimized {
+                    let _ = s.write_all(b"show");
+                }
+                return Ok(());
+            }
+            None
+        }
+    };
     let (rgba, size) = icon_rgba(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -45,7 +66,7 @@ fn main() -> eframe::Result {
             .with_visible(!minimized),
         ..Default::default()
     };
-    eframe::run_native("ChillMic", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("ChillMic", options, Box::new(|cc| Ok(Box::new(App::new(cc, listener)))))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,10 +133,17 @@ struct App {
     last_scan: Instant,
     /// When a virtual cable first appeared while the app was open.
     cable_found_at: Option<Instant>,
+    check: check::VoiceCheck,
+    /// Set by a second launch of the app.
+    show_requested: Arc<AtomicBool>,
+    /// Last automatic restart after a device error, to avoid tight loops.
+    last_recovery: Option<Instant>,
 }
 
 /// While no virtual cable exists, look for one this often.
 const CABLE_POLL: Duration = Duration::from_secs(3);
+/// Otherwise rescan this often to notice plugged or removed devices.
+const DEVICE_POLL: Duration = Duration::from_secs(10);
 /// Keep the spinner up at least this long so a click reads as a check.
 const MIN_SCAN: Duration = Duration::from_millis(700);
 /// How long the "cable found" note stays.
@@ -135,7 +163,19 @@ fn build_autostart() -> Option<auto_launch::AutoLaunch> {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, listener: Option<TcpListener>) -> Self {
+        let show_requested = Arc::new(AtomicBool::new(false));
+        if let Some(listener) = listener {
+            let flag = show_requested.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    drop(conn);
+                    flag.store(true, Relaxed);
+                    ctx.request_repaint();
+                }
+            });
+        }
         theme::apply(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
@@ -164,6 +204,9 @@ impl App {
             scan_started: Instant::now(),
             last_scan: Instant::now(),
             cable_found_at: None,
+            check: check::VoiceCheck::default(),
+            show_requested,
+            last_recovery: None,
         };
         app.refresh_devices();
         // CLI overrides: `--output <name>` picks a device, `--on` starts cleaning.
@@ -173,6 +216,13 @@ impl App {
         }
         if args.iter().any(|a| a == "--on") {
             app.settings.enabled = true;
+        }
+        if args.iter().any(|a| a == "--voice-check") {
+            app.check.open();
+            // Development aid for screenshots: start recording right away.
+            if std::env::var_os("CHILLMIC_AUTORECORD").is_some() {
+                app.check.start_recording(app.settings.mic.as_deref());
+            }
         }
         if app.settings.enabled {
             app.start();
@@ -243,7 +293,10 @@ impl App {
                 if !self.settings.output.as_ref().is_some_and(|o| self.outputs.contains(o)) {
                     self.settings.output = self.outputs.iter().find(|n| devices::is_virtual_cable(n)).cloned();
                 }
-                self.error = None;
+                // Only clear errors from scanning; keep start/autostart errors visible.
+                if self.error.as_deref().is_some_and(|e| e.starts_with("Audio devices:")) {
+                    self.error = None;
+                }
                 if announce && !had_cable && self.has_cable() {
                     self.cable_found_at = Some(Instant::now());
                     if !self.running() {
@@ -356,35 +409,12 @@ impl App {
         }
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
+    /// Meters, power, knob, routing and the setup plate.
+    fn draw_channel(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, module: Rect) {
         let tr = self.tr();
-        let full = ui.max_rect();
-        let module = Rect::from_center_size(full.center(), MODULE);
         let m = module.min.to_vec2();
         let at = |x: f32, y: f32| Pos2::new(x, y) + m;
-        let painter = ui.painter().clone();
-
-        room(&painter, full, module.center());
-        chassis(&painter, module);
-
-        // ---- Header
-        let word = painter.text(at(36.0, 40.0), Align2::LEFT_CENTER, "ChillMic", prop(25.0), INK);
-        silk(&painter, Pos2::new(word.right() + 18.0, word.center().y + 2.0), Align2::LEFT_CENTER, tr.channel_tag, 10.5, SILK);
-        let lang_rect = Rect::from_min_size(at(MODULE.x - 36.0 - 78.0, 26.0), egui::vec2(78.0, 30.0));
-        if lang_switch(ui, lang_rect, &mut self.settings.lang) {
-            if let Some(t) = &mut self.tray {
-                t.relabel(self.settings.lang.tr());
-            }
-        }
-        let tr = self.tr();
-        let (state, color, lit) = match (self.running(), self.bypass) {
-            (true, false) => (tr.live, MINT, true),
-            (true, true) => (tr.bypassed, AMBER, true),
-            _ => (tr.standby, SILK, false),
-        };
-        let state_rect = silk(&painter, Pos2::new(lang_rect.left() - 22.0, lang_rect.center().y), Align2::RIGHT_CENTER, state, 11.0, if lit { color } else { SILK });
-        status_led(&painter, Pos2::new(state_rect.left() - 14.0, state_rect.center().y), color, lit);
-        groove(&painter, module.left() + 24.0, module.right() - 24.0, module.top() + 70.0);
+        let painter = painter.clone();
 
         // ---- Strip
         let ladder_in = Rect::from_min_max(at(70.0, 112.0), at(98.0, 326.0));
@@ -512,6 +542,49 @@ impl App {
             let galley = painter.layout(body, prop(12.5), SILK, 590.0);
             painter.galley(plate_rect.min + egui::vec2(26.0, 30.0), galley, SILK);
         }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let full = ui.max_rect();
+        let module = Rect::from_center_size(full.center(), MODULE);
+        let m = module.min.to_vec2();
+        let at = |x: f32, y: f32| Pos2::new(x, y) + m;
+        let painter = ui.painter().clone();
+
+        room(&painter, full, module.center());
+        chassis(&painter, module);
+
+        // ---- Header
+        let word = painter.text(at(36.0, 40.0), Align2::LEFT_CENTER, "ChillMic", prop(25.0), INK);
+        let tag = silk(&painter, Pos2::new(word.right() + 18.0, word.center().y + 2.0), Align2::LEFT_CENTER, tr.channel_tag, 10.5, SILK);
+        if check::header_button(ui, &painter, Pos2::new(tag.right() + 18.0, word.center().y), tr.check_button, self.check.open).clicked() {
+            if self.check.open { self.check.close() } else { self.check.open() }
+        }
+        let lang_rect = Rect::from_min_size(at(MODULE.x - 36.0 - 78.0, 26.0), egui::vec2(78.0, 30.0));
+        if lang_switch(ui, lang_rect, &mut self.settings.lang) {
+            if let Some(t) = &mut self.tray {
+                t.relabel(self.settings.lang.tr());
+            }
+        }
+        let tr = self.tr();
+        let (state, color, lit) = match (self.running(), self.bypass) {
+            (true, false) => (tr.live, MINT, true),
+            (true, true) => (tr.bypassed, AMBER, true),
+            _ => (tr.standby, SILK, false),
+        };
+        let state_rect = silk(&painter, Pos2::new(lang_rect.left() - 22.0, lang_rect.center().y), Align2::RIGHT_CENTER, state, 11.0, if lit { color } else { SILK });
+        status_led(&painter, Pos2::new(state_rect.left() - 14.0, state_rect.center().y), color, lit);
+        groove(&painter, module.left() + 24.0, module.right() - 24.0, module.top() + 70.0);
+
+        if self.check.open {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.check.close();
+            }
+            self.check.draw(ui, &painter, m, tr, self.settings.mic.as_deref());
+        } else {
+            self.draw_channel(ui, &painter, module);
+        }
 
         // ---- Footer
         if rocker(ui, at(36.0, 546.0), self.bypass, tr.bypass, AMBER, "bypass").clicked() {
@@ -569,6 +642,27 @@ impl eframe::App for App {
             }
         }
 
+        if self.show_requested.swap(false, Relaxed) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        // A device went away (unplugged headset, driver reset): rescan and
+        // restart once with what is there now, instead of sitting there dead.
+        if self.pipeline.as_ref().is_some_and(|p| p.stats.stream_error.load(Relaxed)) {
+            self.pipeline = None;
+            let recently = self.last_recovery.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            if recently {
+                self.settings.enabled = false;
+                self.error = Some("Audio device lost. Check your mic and output, then press power.".into());
+            } else {
+                self.last_recovery = Some(Instant::now());
+                self.refresh_devices();
+                self.start();
+            }
+        }
+
         // Closing while cleaning hides to the tray so the call keeps working.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
@@ -586,14 +680,16 @@ impl eframe::App for App {
         }
 
         self.poll_scan();
-        if !self.has_cable() {
-            if !self.scanning() && self.last_scan.elapsed() >= CABLE_POLL {
-                self.start_scan(ctx);
-            }
-            // Keep the "checked Ns ago" readout and spinner moving.
-            let every = if self.scanning() { 33 } else { 500 };
-            ctx.request_repaint_after(Duration::from_millis(every));
+        let poll = if self.has_cable() { DEVICE_POLL } else { CABLE_POLL };
+        if !self.scanning() && self.last_scan.elapsed() >= poll {
+            self.start_scan(ctx);
         }
+        // Keep the "checked Ns ago" readout and spinner moving.
+        let every = if self.scanning() { 33 } else if self.has_cable() { 1000 } else { 500 };
+        ctx.request_repaint_after(Duration::from_millis(every));
+
+        let atten = (self.settings.atten < ATTEN_UNLIMITED).then_some(self.settings.atten);
+        self.check.tick(ctx, atten);
 
         self.sample_stats();
         let target = if on { 1.0 } else { 0.0 };
